@@ -1,0 +1,85 @@
+name: Publish Nebula model weights
+
+on:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/publish-models.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nebula-models-v1.0.0
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'jingluoguo/nebula-models' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v1.0.0
+    steps:
+      - name: Fetch and verify fixed upstream weights and licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nebula-models"
+          cd "$RUNNER_TEMP/nebula-models"
+
+          fetch() {
+            local url="$1" name="$2" hash="$3" size="$4"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 20 --max-time 360 --output "$name.part" "$url"
+            test "$(wc -c < "$name.part")" -eq "$size"
+            printf '%s  %s\n' "$hash" "$name.part" | sha256sum --check --strict
+            mv -- "$name.part" "$name"
+          }
+
+          fetch 'https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/resolve/dcb19155b962dbb6389f4691a982043a8e651022/Qwen_Qwen3-1.7B-Q4_K_M.gguf' 'Qwen3-1.7B-Q4_K_M.gguf' '72c5c3cb38fa32d5256e2fe30d03e7a64c6c79e668ad84057e3bd66e250b24fb' 1282439584
+          fetch 'https://huggingface.co/CompendiumLabs/bge-small-zh-v1.5-gguf/resolve/5bf683e6a1bd454bbb60ba051088c50731d63fcb/bge-small-zh-v1.5-q8_0.gguf' 'bge-small-zh-v1.5-q8_0.gguf' '5a88d266870fbd27c6f329df60de80e2d4cf3bbd5e6f080bd5c1b2e5abb12039' 26472640
+          fetch 'https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d2787eaed51d12237eafdfe7c5f6077/LICENSE' 'LICENSE-Qwen-Apache-2.0.txt' '5de36594c10839788a8c589443a8ef9d8b8d17c65a1b5807206ae037fc36c6bd' 11544
+          fetch 'https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/master/LICENSE' 'LICENSE-BGE-MIT.txt' '587a673933425dbc36ec61268d3b954051b2d3ef3c9b322ede357976055ffdd5' 1065
+          sha256sum Qwen3-1.7B-Q4_K_M.gguf bge-small-zh-v1.5-q8_0.gguf LICENSE-Qwen-Apache-2.0.txt LICENSE-BGE-MIT.txt > SHA256SUMS.txt
+
+          cat > release-notes.txt <<'NOTES'
+          Optional on-device models for Nebula. The app does not bundle these weights or download them automatically. This repository does not contain app source code.
+
+          - `Qwen3-1.7B-Q4_K_M.gguf` (1,282,439,584 bytes): optional chat model. Base model: [Qwen/Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B), Apache-2.0. Quantized to GGUF by [bartowski](https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/tree/dcb19155b962dbb6389f4691a982043a8e651022); mirrored byte-for-byte under the app's expected filename. See `LICENSE-Qwen-Apache-2.0.txt`.
+          - `bge-small-zh-v1.5-q8_0.gguf` (26,472,640 bytes): optional semantic search model. Base model: [BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5), MIT. Quantized to GGUF by [CompendiumLabs](https://huggingface.co/CompendiumLabs/bge-small-zh-v1.5-gguf/tree/5bf683e6a1bd454bbb60ba051088c50731d63fcb); mirrored byte-for-byte. See `LICENSE-BGE-MIT.txt`.
+
+          SHA-256 checksums are attached as `SHA256SUMS.txt`.
+          NOTES
+      - name: Upload to a draft, verify server digests, then publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/nebula-models"
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title 'Nebula on-device models v1.0.0' --notes-file release-notes.txt \
+            Qwen3-1.7B-Q4_K_M.gguf bge-small-zh-v1.5-q8_0.gguf LICENSE-Qwen-Apache-2.0.txt LICENSE-BGE-MIT.txt SHA256SUMS.txt
+
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > verified-releases.json
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          pages = json.loads(Path('verified-releases.json').read_text())
+          matches = [release for page in pages for release in page if release['tag_name'] == os.environ['TAG']]
+          if len(matches) != 1 or matches[0]['draft'] is not True:
+              raise SystemExit('Expected one draft for the exact release tag.')
+          release = matches[0]
+          expected = dict(line.split('  ', 1)[::-1] for line in Path('SHA256SUMS.txt').read_text().splitlines())
+          expected['SHA256SUMS.txt'] = hashlib.sha256(Path('SHA256SUMS.txt').read_bytes()).hexdigest()
+          assets = {asset['name']: asset for asset in release['assets']}
+          if set(assets) != set(expected):
+              raise SystemExit('Unexpected set of release attachments.')
+          for name, digest in expected.items():
+              if assets[name]['size'] != Path(name).stat().st_size or assets[name].get('digest') != 'sha256:' + digest:
+                  raise SystemExit('Release attachment failed verification: ' + name)
+          PY
+          gh release edit "$TAG" --draft=false
+          gh release view "$TAG" --json isDraft,url
